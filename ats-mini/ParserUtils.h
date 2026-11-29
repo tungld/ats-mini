@@ -41,6 +41,14 @@ inline ByteSpan drop(ByteSpan s, size_t n) {
   return n <= s.size ? ByteSpan{s.data + n, s.size - n} : ByteSpan{};
 }
 
+inline bool equal(ByteSpan s, const char* text, bool ignore_case = true) {
+  if (s.size != std::strlen(text)) return false;
+  for (size_t i = 0; i < s.size; ++i) {
+    if (ignore_case ? lower(s.data[i]) != lower(text[i]) : s.data[i] != text[i]) return false;
+  }
+  return true;
+}
+
 template <size_t N>
 bool copy(ByteSpan s, char (&out)[N]) {
   if (s.size >= N) return false;
@@ -61,6 +69,17 @@ inline bool unsignedNumber(ByteSpan s, uint32_t& out, uint32_t limit = UINT32_MA
     value = value * 10 + digit;
   }
   out = value;
+  return true;
+}
+
+inline bool signedNumber(ByteSpan s, int32_t& out) {
+  const bool negative = s.size != 0 && s.data[0] == '-';
+  if (s.size != 0 && (negative || s.data[0] == '+')) s = drop(s, 1);
+  uint32_t value;
+  if (!unsignedNumber(s, value, negative ? uint32_t(INT32_MAX) + 1 : INT32_MAX)) return false;
+  if (!negative) out = int32_t(value);
+  else if (value == uint32_t(INT32_MAX) + 1) out = INT32_MIN;
+  else out = -int32_t(value);
   return true;
 }
 

@@ -47,7 +47,9 @@
 #define CMD_FM_STEREO  0x3300 // |
 #define CMD_DSP_PATCHES 0x3400 // |
 #define CMD_ABOUT      0x3500 // |
-#define CMD_OFFTIMER   0x3600 //-+
+#define CMD_OFFTIMER   0x3600 // |
+#define CMD_ANTCAP     0x3700 // |
+#define CMD_ENC_ACCEL  0x3800 //-+
 
 // UI Layouts
 #define UI_DEFAULT  0
@@ -65,6 +67,7 @@ typedef struct
 {
   uint8_t idx;      // SI473X device bandwidth index
   const char *desc; // Bandwidth description
+  uint32_t hz;     // Nominal filter width; 0 means automatic
 } Bandwidth;
 
 typedef struct
@@ -113,9 +116,19 @@ extern bool vfoInitialized;
 
 void initVfo();
 VfoState captureVfo();
+// Index must be 0 or 1. The active VFO reflects live receiver settings.
+VfoState getVfo(uint8_t index);
+bool selectVfo(uint8_t index);
+void copyVfo();
+// Apply a frequency in the current band and refresh station information.
+// Callers handle validation, VFO bookkeeping and saving preferences.
+bool applyFrequency(uint32_t freq);
+// A preferred mode selects bands with that default mode and applies it before tuning.
+bool setVfoFrequency(uint8_t index, uint32_t freq, int8_t preferredMode = -1);
+bool setMode(uint8_t mode);
 
 uint8_t seekMode(bool toggle = false);
-void drawSideBar(uint16_t cmd, int x, int y, int sx);
+void drawSideBar(uint16_t cmd, int x, int y);
 bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca);
 void doSelectDigit(int16_t enc);
 bool clickHandler(uint16_t cmd, bool shortPress);
@@ -136,6 +149,12 @@ uint8_t getFreqInputPos();
 int getFreqInputStep();
 const Step *getCurrentStep();
 const Bandwidth *getCurrentBandwidth();
+const Bandwidth *getDefaultBandwidth();
+bool setBandwidthHz(uint32_t hz);
+// Temporarily select an FM/AM band and bandwidth covering the range; restore
+// receiver settings afterward without requesting a preferences save.
+bool scanBandRange(uint32_t from, uint32_t to, uint32_t step, uint32_t bandwidth,
+                   ScanSample sample, void *context);
 uint8_t getRDSMode();
 int getTotalRDSModes();
 
@@ -150,6 +169,7 @@ void doFmStereo(int16_t enc);
 void doRDSMode(int16_t enc);
 void doBandwidth(int16_t enc);
 void doVolume(int16_t enc);
+void doSquelch(int16_t enc);
 void doBrt(int16_t enc);
 void doCal(int16_t enc);
 void doStep(int16_t enc);

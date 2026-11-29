@@ -14,7 +14,7 @@
 #include "Themes.h"
 #include "Utils.h"
 #include "EIBI.h"
-#include "Remote.h"
+#include "UsbMode.h"
 #include "BleMode.h"
 #include "TcpMode.h"
 #include "Splash.h"
@@ -65,6 +65,7 @@ int8_t SsbAgcIdx = 0;                   // Default SSB AGCON  : Range = 0 to 1, 
 int8_t AmAvcIdx = 48;                   // Default AM  = 48 (as per AN332), range = 12 to 90 in steps of 2
 int8_t SsbAvcIdx = 48;                  // Default SSB = 48, range = 12 to 90 in steps of 2
 bool ssbAvcHold = false;                // Temporary; cleared when the band/mode is reinitialized
+bool autoAntennaCapacitor = false;      // Automatic antenna tuning on MW/LW bands
 
 // SoftMute index per mode (AM/SSB)
 int8_t AmSoftMuteIdx = 4;               // Default AM  = 4, range = 0 to 32
@@ -78,6 +79,7 @@ uint8_t FmRegionIdx = 0;                // FM Region
 uint16_t currentBrt = 130;              // Display brightness, range = 10 to 255 in steps of 5
 uint16_t currentSleep = DEFAULT_SLEEP;  // Display sleep timeout, range = 0 to 255 in steps of 5
 long elapsedSleep = millis();           // Display sleep timer
+bool encoderAcceleration = true;        // Accelerate fast encoder rotation
 bool zoomMenu = false;                  // Display zoomed menu item
 int8_t scrollDirection = 1;             // Menu scroll direction
 #if defined(LILYGO_SI473X)
@@ -124,17 +126,16 @@ void setup()
   pinMode(ENCODER_PIN_A, INPUT_PULLUP);
   pinMode(ENCODER_PIN_B, INPUT_PULLUP);
 
-  // Initially disable the audio amplifier until the SI4732 has been setup,
-  // if the target board exposes a separate amplifier enable pin.
-  if(PIN_AMP_EN >= 0)
-  {
-    pinMode(PIN_AMP_EN, OUTPUT);
-    digitalWrite(PIN_AMP_EN, LOW);
-  }
+  // Keep the amplifier off during radio initialization.
+  pinMode(PIN_AMP_EN, OUTPUT);
+  digitalWrite(PIN_AMP_EN, !AMP_ENABLE_LEVEL);
 
   // Firmware owns the mute pin so library power-up cannot release it
-  pinMode(AUDIO_MUTE, OUTPUT);
-  digitalWrite(AUDIO_MUTE, LOW); // Keep inactive until the hardware setting is loaded.
+  if(AUDIO_MUTE >= 0)
+  {
+    pinMode(AUDIO_MUTE, OUTPUT);
+    digitalWrite(AUDIO_MUTE, LOW); // Keep inactive until the hardware setting is loaded.
+  }
 
   // Enable SI4732 VDD
   pinMode(PIN_POWER_ON, OUTPUT);
@@ -229,7 +230,7 @@ void setup()
     while(digitalRead(ENCODER_PUSH_BUTTON)==LOW) delay(100);
   }
 
-  digitalWrite(AUDIO_MUTE, audioClamp ? HIGH : LOW);
+  if(AUDIO_MUTE >= 0) digitalWrite(AUDIO_MUTE, audioClamp ? HIGH : LOW);
 
   // Start a fresh countdown using the configured duration.
   offTimerRestart();
@@ -240,9 +241,8 @@ void setup()
   // If loading bands fails, save default bands
   if(!prefsLoad(SAVE_BANDS|SAVE_VERIFY)) prefsSave(SAVE_BANDS);
 
-  // Audio Amplifier Enable. G8PTN: Added
-  // After the SI4732 has been setup, enable the audio amplifier
-  if(PIN_AMP_EN >= 0) digitalWrite(PIN_AMP_EN, HIGH);
+  // Boards with a separate clamp pin can enable the amplifier before tuning.
+  if(AUDIO_MUTE >= 0) digitalWrite(PIN_AMP_EN, AMP_ENABLE_LEVEL);
 
   patchesInit();
 
@@ -266,6 +266,9 @@ void setup()
   // ICACHE_RAM_ATTR void rotaryEncoder(); see rotaryEncoder implementation below.
   attachInterrupt(digitalPinToInterrupt(ENCODER_PIN_A), rotaryEncoder, CHANGE);
   attachInterrupt(digitalPinToInterrupt(ENCODER_PIN_B), rotaryEncoder, CHANGE);
+
+  receiverName = prefsReceiverName();
+  if(receiverName.isEmpty()) receiverName = RECEIVER_NAME;
 
   // Connect WiFi, if necessary
   netInit(wifiModeIdx);
@@ -436,11 +439,16 @@ void useBand(Band *band)
       rx.setSSBConfig(getCurrentBandwidth()->idx, 1, 0, 1, 0, 1);
       // G8PTN: Commented out
       //rx.setSsbSoftMuteMaxAttenuation(softMuteMaxAttIdx);
-      applyBFO();
     }
 
-    // Set the tuning capacitor for SW or MW/LW
-    // rx.setTuneFrequencyAntennaCapacitor((band->bandType == MW_BAND_TYPE || band->bandType == LW_BAND_TYPE) ? 0 : 1);
+    // Mode setup resets the capacitor; apply the selected policy afterward.
+    bool automatic = autoAntennaCapacitor &&
+      (band->bandType == MW_BAND_TYPE || band->bandType == LW_BAND_TYPE);
+    bool changed = rx.configureAntennaCapacitor(automatic);
+    bool tuned = changed ? rx.setFrequencyConfirmed(receiverFreq)
+                         : rx.waitFrequencyConfirmed(receiverFreq);
+    if(!tuned) return;
+    if(isSSB()) applyBFO();
 
     // G8PTN: Enable GPIO1 as output
     rx.setGpioCtl(1, 0, 0);
@@ -483,11 +491,11 @@ bool updateFrequency(int64_t newFreq, bool wrap)
   uint16_t receiverFreq = getReceiverFrequency(newFreq);
   if(!isSSB() || receiverFreq != getReceiverFrequency(currentFrequency))
   {
-    rx.setFrequency(receiverFreq);
+    if(!rx.setFrequencyConfirmed(receiverFreq)) return false;
     if(isSSB()) doAgc(0);
   }
 
-  currentFrequency = isSSB()? newFreq : freqToHz(rx.getFrequency(), currentMode);
+  currentFrequency = isSSB()? newFreq : freqToHz(receiverFreq, currentMode);
   if(isSSB()) applyBFO();
   band->currentFreq = currentFrequency;
   return true;
@@ -502,7 +510,7 @@ bool consumeAbortPending()
     return true;
   }
   if(bleConsumeAbortPending(bleModeIdx)) return true;
-  if(serialConsumeAbortPending(usbModeIdx)) return true;
+  if(usbConsumeAbortPending(usbModeIdx)) return true;
   if(tcpConsumeAbortPending(tcpModeIdx)) return true;
 
   // Checking isPressed without debouncing because this helper is used from
@@ -525,34 +533,47 @@ void showFrequencySeek(uint16_t freq)
   drawScreen();
 }
 
+// Hardware station seek, independent of the menu's schedule-seek setting.
+bool seekStation(bool up)
+{
+  if(currentMode != FM && currentMode != AM) return false;
+  muteOn(MUTE_TEMP, true);
+  clearStationInfo();
+  rssi = snr = 0;
+
+  // Pending input cancels the seek and is consumed without executing its command.
+  seekStop = false;
+  if(!consumeAbortPending())
+  {
+    const uint32_t savedFrequency = currentFrequency;
+    rx.seekStationProgress(showFrequencySeek, consumeAbortPending, up ? 1 : 0);
+    const uint32_t target = freqToHz(rx.getCurrentFrequency(), currentMode);
+    // Cancellation can precede the final hardware frequency; confirm it before reporting.
+    currentFrequency = savedFrequency;
+    updateFrequency(target, true);
+  }
+
+  clearStationInfo();
+  identifyFrequency(currentFrequency);
+  muteOn(MUTE_TEMP, false);
+  return true;
+}
+
 //
 // Handle encoder rotation in seek mode
 //
 bool doSeek(int16_t enc, int16_t enca)
 {
-  // Silence seek audio using the configured hardware mute method.
-  muteOn(MUTE_TEMP, true, !audioClamp);
-  if(seekMode() == SEEK_DEFAULT)
-  {
-    if(isSSB())
-    {
-      updateFrequency(currentFrequency + (int64_t)enca * getCurrentStep()->step, true);
-    }
-    else
-    {
-      // Clear stale parameters
-      clearStationInfo();
-      rssi = snr = 0;
+  const bool scheduleSeek = seekMode() == SEEK_SCHEDULE;
+  if(!scheduleSeek && !isSSB()) return seekStation(enc > 0);
 
-      // Clear only the encoder latch. Pending remote input cancels the seek
-      // and is consumed without executing its command.
-      seekStop = false;
-      if(!consumeAbortPending())
-        rx.seekStationProgress(showFrequencySeek, consumeAbortPending, enc>0? 1 : 0);
-      updateFrequency(freqToHz(rx.getFrequency(), currentMode), true);
-    }
+  // Silence seek audio using the configured hardware mute method.
+  muteOn(MUTE_TEMP, true);
+  if(!scheduleSeek)
+  {
+    updateFrequency(currentFrequency + (int64_t)enca * getCurrentStep()->step, true);
   }
-  else if(seekMode() == SEEK_SCHEDULE && enc)
+  else if(enc)
   {
     uint8_t hour, minute;
     // Clock is valid because the above seekMode() call checks that
@@ -571,7 +592,7 @@ bool doSeek(int16_t enc, int16_t enca)
   // Check for named frequencies
   identifyFrequency(currentFrequency);
   // Will need a redraw
-  muteOn(MUTE_TEMP, false, !audioClamp);
+  muteOn(MUTE_TEMP, false);
   return(true);
 }
 
@@ -691,6 +712,7 @@ bool handleRotation(int16_t enc, int16_t accelerated, bool pressed)
     currentCmd = CMD_NONE;
     return true;
   }
+  if(!encoderAcceleration) accelerated = enc;
   bool changed = false;
   if(pressed)
   {
@@ -800,7 +822,7 @@ void loop()
     needRedraw |= handleClick(button.wasShortPressed);
 
   // Each source executes independently, so simultaneous inputs are not lost.
-  needRedraw |= serialLoop(usbModeIdx);
+  needRedraw |= usbLoop(usbModeIdx);
   needRedraw |= bleLoop(bleModeIdx);
   needRedraw |= tcpLoop(tcpModeIdx);
   uint32_t currentTime = millis();

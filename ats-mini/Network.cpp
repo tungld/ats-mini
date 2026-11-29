@@ -15,11 +15,53 @@
 #define WIFI_TOTAL_TIMEOUT  30000
 #define WIFI_ATTEMPT_TIMEOUT  5000
 #define WIFI_DISCOVERY_TIMEOUT  15000 // Leave time to connect after probing hidden APs
-#define NTP_TIMEOUT  15000
+#define NTP_TIMEOUT  45000 // Allow startup delay and fallback to the third server
 
-#ifndef WIFI_POWER_LEVEL
-#define WIFI_POWER_LEVEL WIFI_POWER_17dBm
-#endif
+const int8_t wifiPowerOptions[] = {
+  2, 5, 7, 9, 11, 13, 14, 15, 17, 18, 20
+};
+const size_t wifiPowerCount = sizeof(wifiPowerOptions) / sizeof(wifiPowerOptions[0]);
+
+std::atomic<int8_t> wifiPowerDbm{WIFI_POWER_DEFAULT_DBM};
+
+bool wifiPowerValid(int power)
+{
+  for(int8_t option : wifiPowerOptions)
+    if(power == option) return true;
+  return false;
+}
+
+bool wifiApplyPower()
+{
+  // Keep the setting for the next startup when Wi-Fi is off.
+  if(WiFi.getMode() == WIFI_MODE_NULL) return true;
+  // Integer labels 9 and 17 represent SDK limits of 8.5 and 16.5 dBm.
+  int8_t powerDbm = wifiPowerDbm.load();
+  int8_t powerQuarterDbm = powerDbm * 4;
+  if(powerDbm == 9 || powerDbm == 17) powerQuarterDbm -= 2;
+  return esp_wifi_set_max_tx_power(powerQuarterDbm) == ESP_OK;
+}
+
+String receiverName;
+
+String receiverHostname(String name)
+{
+  name.toLowerCase();
+  name.replace(' ', '-');
+  return name;
+}
+
+bool receiverNameValid(const String &name)
+{
+  if(name.length() > RECEIVER_NAME_MAX) return false;
+  for(size_t i = 0; i < name.length(); ++i)
+  {
+    char c = name[i];
+    if((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) continue;
+    if((c != '-' && c != ' ') || i == 0 || i + 1 == name.length()) return false;
+  }
+  return true;
+}
 
 enum class NetState : uint8_t { Idle, Scanning, Probing, Connecting, Retry, Online };
 static NetState netState = NetState::Idle;
@@ -48,7 +90,6 @@ static uint8_t probeNetwork = 0;
 //
 // Access Point (AP) mode settings
 //
-static const char *apSSID    = RECEIVER_NAME;
 static const char *apPWD     = 0;       // No password
 static const int   apChannel = 10;      // WiFi channel number (1..13)
 static const bool  apHideMe  = false;   // TRUE: disable SSID broadcast
@@ -282,7 +323,7 @@ void netInit(uint8_t netMode)
   if(netMode != NET_SYNC)
   {
     webInit();
-    MDNS.begin("atsmini");
+    MDNS.begin(receiverHostname(receiverName));
     MDNS.addService("http", "tcp", 80);
   }
 
@@ -298,7 +339,7 @@ void netInit(uint8_t netMode)
     wifiStartScan();
   }
   else
-    statusShow("Use Access Point " RECEIVER_NAME, "IP : 10.1.1.1 or atsmini.local");
+    statusShow(("Use Access Point " + receiverName).c_str(), ("IP : 10.1.1.1 or " + receiverHostname(receiverName) + ".local").c_str());
 }
 
 bool ntpIsAvailable()
@@ -320,7 +361,7 @@ static void wifiRegisterPowerLevelCallback()
 static void wifiPowerLevelOnEvent(WiFiEvent_t event)
 {
   (void)event;
-  WiFi.setTxPower(WIFI_POWER_LEVEL);
+  wifiApplyPower();
 }
 
 //
@@ -334,7 +375,7 @@ static void wifiInitAP()
   IPAddress subnet(255, 255, 255, 0);
 
   // Start as access point (AP)
-  WiFi.softAP(apSSID, apPWD, apChannel, apHideMe, apClients);
+  WiFi.softAP(receiverName.c_str(), apPWD, apChannel, apHideMe, apClients);
   WiFi.softAPConfig(ip, gateway, subnet);
 }
 
@@ -416,15 +457,15 @@ static void wifiConnected(uint32_t now)
   esp_sntp_set_time_sync_notification_cb([](struct timeval *) {
     timeSynchronized.store(true);
   });
-  esp_sntp_set_sync_interval(5 * 60 * 1000);
-  configTime(0, 0, "pool.ntp.org");
+  esp_sntp_set_sync_interval(4 * 60 * 60 * 1000);
+  configTime(0, 0, "atsmini.pool.ntp.org");
   attemptStarted = now;
   netState = NetState::Online;
   if(activeNetMode == NET_SYNC)
     statusShow("Synchronizing time...", nullptr, 0);
   else
     statusShow(("Connected to WiFi network (" + WiFi.SSID() + ")").c_str(),
-               ("IP : " + WiFi.localIP().toString() + " or atsmini.local").c_str());
+               (WiFi.localIP().toString() + " or " + receiverHostname(receiverName) + ".local").c_str());
 }
 
 static void wifiConnectionFailed()
@@ -439,7 +480,7 @@ static void wifiConnectionFailed()
     WiFi.scanDelete();
   }
   if(activeNetMode == NET_AP_CONNECT)
-    statusShow("No WiFi connection", "Use Access Point " RECEIVER_NAME " at 10.1.1.1");
+    statusShow("No WiFi connection", ("AP: " + receiverName + " at 10.1.1.1").c_str());
   else
     statusShow("No WiFi connection");
 }
